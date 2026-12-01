@@ -1,0 +1,83 @@
+# corral audit of this fork, run by hand (workflow_dispatch) for corral's
+# re-proving runs. Never pull_request: a PR run grades GitHub's merge ref,
+# which records no clean-tree state, so its entry cannot count as proof.
+# Every seat, the cap, the path and the corral version are required inputs:
+# corral has no default models, and neither does this workflow.
+name: corral audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      corral-version:
+        description: "corral commit or tag to install (go install …@<ref>)"
+        required: true
+      path:
+        description: "directory to audit, relative to the repo root"
+        required: true
+      derive-model: { description: "goal-derivation seat", required: true }
+      mutant-model: { description: "mutant-generator seat", required: true }
+      writer-model: { description: "test-writer seat", required: true }
+      critic-model: { description: "test-critic seat (must differ from the writer)", required: true }
+      max-tokens: { description: "token cap across all seats", required: true }
+      timeout: { description: "per-file budget, Go duration", required: true }
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: bcmath, gmp
+          coverage: pcov   # corral's evidence pass pairs tests to files by coverage
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+      - name: Keep installed dependencies and the ledger out of the tree's state
+        # corral records whether the audited tree differed from HEAD; untracked
+        # dependency and ledger directories would mark it dirty, and a dirty
+        # run cannot count as proof. A local exclude changes no tracked file.
+        run: printf 'vendor/\ncomposer.lock\n.phpunit.result.cache\n.corral-ledger/\n.corral/\n' >> .git/info/exclude
+      - name: Check out the ledger branch (create it on first use)
+        run: |
+          if git ls-remote --exit-code --heads origin corral/ledger >/dev/null 2>&1; then
+            git fetch --no-tags origin corral/ledger
+            git worktree add .corral-ledger origin/corral/ledger
+          else
+            git worktree add --detach .corral-ledger
+            (cd .corral-ledger && git checkout --orphan corral/ledger && git rm -rfq . && echo "corral's record of this fork — see https://github.com/pdbethke/corralai/blob/main/docs/corral/github-action.md" > README.md)
+          fi
+      - name: Confirm the tree reads clean before the audit
+        run: test -z "$(git status --porcelain --untracked-files=all)" || { git status --porcelain --untracked-files=all; exit 1; }
+      - uses: pdbethke/corralai@450dd6d2b17e3236f1eb43b085a0c10f652b697c # v1.0.0-rc.36
+        with:
+          corral-version: ${{ inputs.corral-version }}
+          test-command: php vendor/bin/phpunit
+          diff-base: ""
+          path: ${{ inputs.path }}
+          ledger: .corral-ledger
+          derive-model: ${{ inputs.derive-model }}
+          mutant-model: ${{ inputs.mutant-model }}
+          writer-model: ${{ inputs.writer-model }}
+          critic-model: ${{ inputs.critic-model }}
+          max-tokens: ${{ inputs.max-tokens }}
+          timeout: ${{ inputs.timeout }}
+          anthropic-key: ${{ secrets.ANTHROPIC_API_KEY }}
+      - name: Attest this run's ledger entry (keyless, via the workflow's identity)
+        if: always()
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: .corral-ledger/scans/*.json.gz
+      - name: Commit the ledger back
+        if: always()
+        run: |
+          cd .corral-ledger
+          git add -A
+          git -c user.name=corral -c user.email=corral@users.noreply.github.com commit -qm "corral: ${{ github.sha }}" || exit 0
+          git push origin HEAD:corral/ledger
